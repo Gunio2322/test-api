@@ -1,129 +1,222 @@
 const express = require('express');
 const cors = require('cors');
+const modbusService = require('./modbusService');
+
 const app = express();
 const PORT = 5000;
 
-// ============================================
-// MIDDLEWARE
-// ============================================
-app.use(cors());           // Pozwala na zapytania z React (port 3000)
-app.use(express.json());   // Parsuje JSON z body
+app.use(cors());
+app.use(express.json());
 
 // ============================================
-// BAZA DANYCH (in-memory)
-// ============================================
-let users = [
-  { id: 1, name: 'Jan Kowalski', age: 25, city: 'Warszawa' },
-  { id: 2, name: 'Anna Nowak', age: 30, city: 'Kraków' },
-  { id: 3, name: 'Piotr Wiśniewski', age: 28, city: 'Gdańsk' }
-];
-
-let nextId = 4;
-
-// ============================================
-// ROUTES - API ENDPOINTS
+// POŁĄCZENIE Z PLC
 // ============================================
 
-// 📖 GET - Pobierz wszystkich użytkowników
-app.get('/api/users', (req, res) => {
-  console.log('GET /api/users - Pobrano wszystkich użytkowników');
-  res.json(users);
+// Automatyczne połączenie przy starcie
+modbusService.connectToPLC().catch(err => {
+  console.error('Nie udało się połączyć przy starcie:', err.message);
 });
 
-// 📖 GET - Pobierz jednego użytkownika po ID
-app.get('/api/users/:id', (req, res) => {
-  const userId = parseInt(req.params.id);
-  const user = users.find(u => u.id === userId);
-  
-  if (!user) {
-    console.log(`GET /api/users/${userId} - Nie znaleziono`);
-    return res.status(404).json({ error: 'Użytkownik nie znaleziony' });
+// Status połączenia
+app.get('/api/plc/status', (req, res) => {
+  const status = modbusService.getConnectionStatus();
+  res.json(status);
+});
+
+// Manualne połączenie
+app.post('/api/plc/connect', async (req, res) => {
+  try {
+    const result = await modbusService.connectToPLC();
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
   }
-  
-  console.log(`GET /api/users/${userId} - Znaleziono:`, user);
-  res.json(user);
 });
 
-// ✏️ POST - Dodaj nowego użytkownika
-app.post('/api/users', (req, res) => {
-  const { name, age, city } = req.body;
-  
-  // Walidacja
-  if (!name || !age) {
-    return res.status(400).json({ error: 'Brak wymaganych pól: name, age' });
+// Rozłączenie
+app.post('/api/plc/disconnect', async (req, res) => {
+  try {
+    const result = await modbusService.disconnectFromPLC();
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
   }
-  
-  const newUser = {
-    id: nextId++,
-    name,
-    age: parseInt(age),
-    city: city || 'Nie podano'
-  };
-  
-  users.push(newUser);
-  console.log('POST /api/users - Dodano:', newUser);
-  res.status(201).json(newUser);
-});
-
-// 🔄 PUT - Aktualizuj użytkownika
-app.put('/api/users/:id', (req, res) => {
-  const userId = parseInt(req.params.id);
-  const user = users.find(u => u.id === userId);
-  
-  if (!user) {
-    console.log(`PUT /api/users/${userId} - Nie znaleziono`);
-    return res.status(404).json({ error: 'Użytkownik nie znaleziony' });
-  }
-  
-  const { name, age, city } = req.body;
-  
-  if (name) user.name = name;
-  if (age) user.age = parseInt(age);
-  if (city !== undefined) user.city = city;
-  
-  console.log(`PUT /api/users/${userId} - Zaktualizowano:`, user);
-  res.json(user);
-});
-
-// 🗑️ DELETE - Usuń użytkownika
-app.delete('/api/users/:id', (req, res) => {
-  const userId = parseInt(req.params.id);
-  const userIndex = users.findIndex(u => u.id === userId);
-  
-  if (userIndex === -1) {
-    console.log(`DELETE /api/users/${userId} - Nie znaleziono`);
-    return res.status(404).json({ error: 'Użytkownik nie znaleziony' });
-  }
-  
-  const deletedUser = users.splice(userIndex, 1)[0];
-  console.log(`DELETE /api/users/${userId} - Usunięto:`, deletedUser);
-  res.json({ message: 'Usunięto użytkownika', user: deletedUser });
 });
 
 // ============================================
-// ROOT ENDPOINT
+// ALARMY
 // ============================================
+
+// Pobierz wszystkie alarmy
+app.get('/api/plc/alarms', async (req, res) => {
+  try {
+    const alarms = await modbusService.readAlarms();
+    res.json(alarms);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Pobierz tylko aktywne alarmy
+app.get('/api/plc/alarms/active', async (req, res) => {
+  try {
+    const alarms = await modbusService.getActiveAlarms();
+    res.json(alarms);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Skasuj konkretny alarm
+app.post('/api/plc/alarms/clear/:id', async (req, res) => {
+  try {
+    const alarmId = parseInt(req.params.id);
+    const result = await modbusService.clearAlarm(alarmId);
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Skasuj wszystkie alarmy
+app.post('/api/plc/alarms/clear-all', async (req, res) => {
+  try {
+    const result = await modbusService.clearAllAlarms();
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// STAN URZĄDZENIA
+// ============================================
+
+app.get('/api/plc/device-status', async (req, res) => {
+  try {
+    const status = await modbusService.readDeviceStatus();
+    res.json(status);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// STEROWANIE
+// ============================================
+
+app.post('/api/plc/start', async (req, res) => {
+  try {
+    const result = await modbusService.startDevice();
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/plc/stop', async (req, res) => {
+  try {
+    const result = await modbusService.stopDevice();
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/plc/reset', async (req, res) => {
+  try {
+    const result = await modbusService.resetDevice();
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// DANE LIVE (połączone)
+// ============================================
+
+app.get('/api/plc/live-data', async (req, res) => {
+  try {
+    const [status, alarms] = await Promise.all([
+      modbusService.readDeviceStatus(),
+      modbusService.getActiveAlarms()
+    ]);
+    
+    res.json({
+      deviceStatus: status,
+      activeAlarms: alarms,
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// HEALTHCHECK
+// ============================================
+
+app.get('/api/plc/health', async (req, res) => {
+  try {
+    const health = await modbusService.healthCheck();
+    res.json(health);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// ROOT
+// ============================================
+
 app.get('/', (req, res) => {
   res.json({
-    message: 'Test API - React + Express',
-    endpoints: [
-      'GET    /api/users',
-      'GET    /api/users/:id',
-      'POST   /api/users',
-      'PUT    /api/users/:id',
-      'DELETE /api/users/:id'
-    ]
+    message: 'PLC Dashboard API - Mitsubishi Modbus TCP',
+    endpoints: {
+      connection: [
+        'GET  /api/plc/status',
+        'POST /api/plc/connect',
+        'POST /api/plc/disconnect'
+      ],
+      alarms: [
+        'GET  /api/plc/alarms',
+        'GET  /api/plc/alarms/active',
+        'POST /api/plc/alarms/clear/:id',
+        'POST /api/plc/alarms/clear-all'
+      ],
+      device: [
+        'GET  /api/plc/device-status'
+      ],
+      control: [
+        'POST /api/plc/start',
+        'POST /api/plc/stop',
+        'POST /api/plc/reset'
+      ],
+      other: [
+        'GET  /api/plc/live-data',
+        'GET  /api/plc/health'
+      ]
+    }
   });
 });
 
 // ============================================
 // START SERVER
 // ============================================
+
 app.listen(PORT, () => {
   console.log('╔═══════════════════════════════════════╗');
-  console.log('║  Test API Server - Running 🚀        ║');
+  console.log('║  PLC Dashboard API - Running 🚀       ║');
   console.log('╠═══════════════════════════════════════╣');
   console.log(`║  URL: http://localhost:${PORT}           ║`);
-  console.log('║  Endpoints: /api/users                ║');
+  console.log('║  PLC: Mitsubishi Modbus TCP           ║');
   console.log('╚═══════════════════════════════════════╝');
+});
+
+// Graceful shutdown
+process.on('SIGINT', async () => {
+  console.log('\n🛑 Zatrzymywanie serwera...');
+  await modbusService.disconnectFromPLC();
+  process.exit(0);
 });

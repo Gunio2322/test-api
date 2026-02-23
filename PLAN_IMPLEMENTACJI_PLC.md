@@ -249,6 +249,79 @@ const createModbusService = () => {
   };
 
   // ========================================
+  // RETRY LOGIC - Automatyczne ponowne próby
+  // ========================================
+  
+  /**
+   * Wrapper dodający automatyczne ponowne próby dla operacji Modbus
+   * @param {Function} operation - Funkcja asynchroniczna do wykonania
+   * @param {number} maxRetries - Maksymalna liczba ponownych prób (domyślnie 3)
+   * @param {number} retryDelay - Opóźnienie między próbami w ms (domyślnie 1000)
+   * @returns {Promise} - Wynik operacji lub błąd po wyczerpaniu prób
+   */
+  const withRetry = async (operation, maxRetries = 3, retryDelay = 1000) => {
+    let lastError;
+    
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        return await operation();
+      } catch (error) {
+        lastError = error;
+        
+        if (attempt < maxRetries) {
+          console.log(`⚠️ Próba ${attempt}/${maxRetries} nie powiodła się: ${error.message}`);
+          console.log(`🔄 Ponowna próba za ${retryDelay}ms...`);
+          
+          // Exponential backoff - zwiększ opóźnienie z każdą próbą
+          await new Promise(resolve => setTimeout(resolve, retryDelay * attempt));
+        }
+      }
+    }
+    
+    console.error(`❌ Wszystkie ${maxRetries} próby nie powiodły się`);
+    throw lastError;
+  };
+
+  // ========================================
+  // TIMEOUT HANDLING - Limity czasu
+  // ========================================
+  
+  /**
+   * Wrapper dodający timeout do operacji asynchronicznej
+   * @param {Function} operation - Funkcja asynchroniczna do wykonania
+   * @param {number} timeoutMs - Limit czasu w milisekundach (domyślnie 5000)
+   * @returns {Promise} - Wynik operacji lub błąd timeout
+   */
+  const withTimeout = async (operation, timeoutMs = 5000) => {
+    return Promise.race([
+      operation(),
+      new Promise((_, reject) => 
+        setTimeout(() => reject(new Error(`Timeout: operacja przekroczyła ${timeoutMs}ms`)), timeoutMs)
+      )
+    ]);
+  };
+
+  /**
+   * Kombinacja retry + timeout dla krytycznych operacji
+   * @param {Function} operation - Funkcja asynchroniczna
+   * @param {Object} options - Opcje konfiguracyjne
+   * @returns {Promise}
+   */
+  const withRetryAndTimeout = async (operation, options = {}) => {
+    const { 
+      maxRetries = 3, 
+      retryDelay = 1000, 
+      timeout = 5000 
+    } = options;
+    
+    return withRetry(
+      () => withTimeout(operation, timeout),
+      maxRetries,
+      retryDelay
+    );
+  };
+
+  // ========================================
   // POŁĄCZENIE
   // ========================================
   
@@ -306,16 +379,37 @@ const createModbusService = () => {
     unitId: config.unitId
   });
 
+
+
+
+
+ //TU ZATRZYMANY ANALIZA KODU
+
+
+
+
+
+
+
   // ========================================
   // ALARMY
   // ========================================
+
+  // Funkcja readAlarms() odczytuje wszystkie alarmy z PLC poprzez odczyt coili (bitów binarnych) z określonego zakresu adresów. Dla każdego bitu tworzy obiekt alarmu wzbogacony o metadane z definicji alarmów (alarmDefs). Zwrócona tablica zawiera pełne informacje o alarmach: identyfikator, adres, stan aktywności, nazwę, poziom ważności, opis oraz timestamp dla aktywnych alarmów. Jeśli odczyt się nie powiedzie, funkcja oznacza połączenie jako nieaktywne i propaguje błąd.
+
+Funkcja getActiveAlarms() jest wygodną nakładką filtrującą tylko aktywne alarmy. Funkcja clearAlarm() kasuje pojedynczy alarm wysyłając impuls resetujący na odpowiedni adres w obszarze alarmReset. Ważne jest że używa funkcji writeCoilPulse() która zapewnia że sygnał zostanie zarówno wysłany jak i zresetowany.
+
+Istotną kwestią w clearAllAlarms() jest sekwencyjne kasowanie alarmów (pętla z await) zamiast równoległego. To celowy wybór aby nie przeciążyć PLC dużą liczbą jednoczesnych żądań, co mogłoby spowodować problemy komunikacyjne lub przeciążenie kontrolera.
   
   const readAlarms = async () => {
     try {
       const { startAddress, count } = registers.alarms;
       
-      // Odczyt bitów alarmowych
-      const data = await client.readCoils(startAddress, count);
+      // Odczyt bitów alarmowych z retry i timeout
+      const data = await withRetryAndTimeout(
+        () => client.readCoils(startAddress, count),
+        { maxRetries: 2, retryDelay: 500, timeout: 3000 }
+      );
       
       const alarms = data.data.map((value, index) => {
         const alarmId = index + 1;
@@ -384,18 +478,32 @@ const createModbusService = () => {
   // ========================================
   // STAN URZĄDZENIA
   // ========================================
+  // Funkcja readDeviceStatus() demonstruje zaawansowane techniki optymalizacji komunikacji. Definiuje dwie funkcje pomocnicze: readCoil() dla odczytu bitów statusowych i readHolding() dla rejestrów przechowujących wartości liczbowe. Kluczową optymalizacją jest użycie Promise.all() do równoległego odczytu wszystkich parametrów, co drastycznie redukuje czas odpowiedzi w porównaniu do sekwencyjnych zapytań.
+
+//Funkcja odczytuje najpierw cztery bity statusowe (running, stopped, emergency, warning), a następnie siedem wartości analogowych (temperatura, ciśnienie, prędkość, czas pracy, licznik cykli, wibracje, prąd). Zwróć uwagę na odczyt rejestrów 32-bitowych (runtime, cycleCounter) gdzie używa się dwóch 16-bitowych rejestrów łączonych operacją bitową (data[0] << 16) | data[1]. Wartości analogowe są skalowane przez dzielenie przez współczynnik skali zdefiniowany w konfiguracji.
   
   const readDeviceStatus = async () => {
     try {
       const ds = registers.deviceStatus;
       
-      // Funkcja pomocnicza do odczytu pojedynczego coila
+      // Funkcja pomocnicza do odczytu pojedynczego coila z timeout
       const readCoil = async (address) => 
-        (await client.readCoils(address, 1)).data[0];
+        (await withTimeout(
+          () => client.readCoils(address, 1),
+          2000
+        )).data[0];
+//Ten kod ilustruje ważny wzorzec w programowaniu - tworzenie małych, specjalizowanych funkcji pomocniczych które enkapsulują powtarzalne operacje. Zauważ że funkcja jest zdefiniowana wewnątrz readDeviceStatus(), co sprawia że jest prywatna dla tej funkcji - nie "zanieczyszcza" globalnej przestrzeni nazw i jest dostępna tylko tam gdzie jest potrzebna.
+
+//Gotcha: Pamiętaj że jeśli adres nie istnieje lub komunikacja się nie powiedzie, funkcja rzuci wyjątek który musi być obsłużony przez kod wywołujący. Nie ma tutaj wbudowanej obsługi błędów - to jest celowe, ponieważ pozwala zewnętrznemu try-catch obsłużyć wszystkie błędy komunikacji w jednym miejscu
+
+
       
-      // Funkcja pomocnicza do odczytu holding register
+      // Funkcja pomocnicza do odczytu holding register z timeout
       const readHolding = async (address, length = 1) => 
-        (await client.readHoldingRegisters(address, length)).data;
+        (await withTimeout(
+          () => client.readHoldingRegisters(address, length),
+          2000
+        )).data;
       
       // Odczyt bitów statusowych (równolegle)
       const [running, stopped, emergency, warning] = await Promise.all([
@@ -438,25 +546,54 @@ const createModbusService = () => {
     }
   };
 
+//Funkcja odczytuje najpierw cztery bity statusowe (running, stopped, emergency, warning), a następnie siedem wartości analogowych (temperatura, ciśnienie, prędkość, czas pracy, licznik cykli, wibracje, prąd). Zwróć uwagę na odczyt rejestrów 32-bitowych (runtime, cycleCounter) gdzie używa się dwóch 16-bitowych rejestrów łączonych operacją bitową (data[0] << 16) | data[1]. Wartości analogowe są skalowane przez dzielenie przez współczynnik skali zdefiniowany w konfiguracji.
+
+
+
   // ========================================
   // STEROWANIE
   // ========================================
   
+  /**
+   * Wysyła impuls (pulse) na coil - ustawia na true, czeka, resetuje na false
+   * POPRAWIONA IMPLEMENTACJA z Promise i obsługą błędów
+   * @param {number} address - Adres coil do którego wysłać impuls
+   * @param {number} duration - Czas trwania impulsu w ms (domyślnie 500)
+   * @returns {Promise<void>}
+   */
   const writeCoilPulse = async (address, duration = 500) => {
-    await client.writeCoil(address, true);
-    setTimeout(async () => {
-    // Użyj Promise zamiast setTimeout dla lepszej kontroli async
-    return new Promise((resolve) => {
-      setTimeout(async () => {
-        try {
-          await client.writeCoil(address, false);
-          resolve();
-        } catch (error) {
-          console.error('❌ Błąd resetowania impulsu:', error.message);
-          resolve(); // Nie blokuj nawet przy błędzie resetu
-        }
-      }, duration);
+    try {
+      // Ustaw coil na TRUE
+      await withTimeout(
+        () => client.writeCoil(address, true),
+        2000
+      );
+      
+      console.log(`✅ Impuls wysłany na adres ${address}`);
+      
+      // Poczekaj określony czas, potem zresetuj
+      return new Promise((resolve, reject) => {
+        setTimeout(async () => {
+          try {
+            // Resetuj coil na FALSE
+            await withTimeout(
+              () => client.writeCoil(address, false),
+              2000
+            );
+            console.log(`✅ Impuls zresetowany na adresie ${address}`);
+            resolve();
+          } catch (error) {
+            console.error(`❌ Błąd resetowania impulsu na ${address}:`, error.message);
+            // Rozwiązujemy nawet przy błędzie resetu, aby nie blokować
+            resolve();
+          }
+        }, duration);
+      });
+    } catch (error) {
+      console.error(`❌ Błąd wysyłania impulsu na ${address}:`, error.message);
+      throw error;
     }
+  };
 
   const startDevice = async () => {
     try {
@@ -512,10 +649,34 @@ const createModbusService = () => {
   // HEALTHCHECK
   // ========================================
   
+//Funkcja Health Check
+// Funkcja healthCheck jest asynchroniczną metodą monitorującą stan połączenia z urządzeniem PLC. Jej głównym zadaniem jest weryfikacja, czy komunikacja z PLC jest nadal aktywna poprzez wykonanie prostej operacji odczytu. Funkcja odczytuje tylko jeden rejestr holding (adres 0) z timeoutem wynoszącym 2 sekundy, co jest minimalnym testem potwierdzającym responsywność urządzenia.
+
+// Kluczowe aspekty:
+
+// Szybka weryfikacja: Zamiast wykonywać złożone operacje, funkcja odczytuje minimalną ilość danych (1 rejestr), co minimalizuje obciążenie sieci i urządzenia.
+// Timeout protection: Dzięki funkcji withTimeout z 2-sekundowym limitem, health check nie będzie blokować aplikacji, jeśli PLC nie odpowiada.
+// Obsługa błędów: W przypadku niepowodzenia, funkcja aktualizuje flagę isConnected na false i zwraca obiekt z informacją o błędzie, co pozwala aplikacji reagować na utratę połączenia.
+// Pattern Singletona
+// Fragment kończy się eksportem serwisu jako singletona poprzez module.exports = createModbusService(). To oznacza, że funkcja createModbusService() jest wykonywana natychmiast podczas importu modułu, a jej wynik (obiekt z metodami API) jest cachowany. Każde kolejne wywołanie require() tego modułu zwróci dokładnie tę samą instancję.
+
+// Publiczne API
+// Obiekt zwracany przez funkcję zawiera 12 metod publicznych, tworząc façade pattern dla komunikacji Modbus. Ten interfejs abstrahuje szczegóły implementacji protokołu Modbus i zapewnia spójny API dla reszty aplikacji. Metody są pogrupowane funkcjonalnie: zarządzanie połączeniem (connectToPLC, disconnectFromPLC), obsługa alarmów (readAlarms, clearAlarm), sterowanie urządzeniem (startDevice, stopDevice) oraz monitoring (healthCheck, getConnectionStatus).
+
+// Gotcha: Zauważ, że isConnected jest zmienną zamkniętą (closure) poza zwracanym obiektem, co oznacza, że tylko funkcje wewnątrz createModbusService mogą ją modyfikować, zapewniając enkapsulację stanu połączenia.
+
+
+
+
+
+  
   const healthCheck = async () => {
     try {
-      // Spróbuj odczytać jeden rejestr
-      await client.readHoldingRegisters(0, 1);
+      // Spróbuj odczytać jeden rejestr z krótkim timeoutem
+      await withTimeout(
+        () => client.readHoldingRegisters(0, 1),
+        2000
+      );
       return { connected: true };
     } catch (error) {
       isConnected = false;
@@ -551,6 +712,47 @@ module.exports = createModbusService();
 **Zmodyfikować plik: `server/server.js`**
 
 ```javascript
+
+// Inicjalizacja i Konfiguracja
+// Na początku kodu importowane są niezbędne moduły: express do tworzenia serwera HTTP, cors do obsługi Cross-Origin Resource Sharing (umożliwia żądania z innych domen), oraz wcześniej napisany modbusService zawierający logikę komunikacji Modbus. Aplikacja nasłuchuje na porcie 5000 i wykorzystuje middleware cors() oraz express.json() do parsowania żądań JSON.
+
+// Gotcha: Automatyczne połączenie z PLC następuje natychmiast po uruchomieniu serwera poprzez modbusService.connectToPLC().catch(). Jeśli połączenie się nie powiedzie, aplikacja loguje błąd, ale nie zatrzymuje się - pozwala to na późniejsze manualne połączenie poprzez endpoint /api/plc/connect.
+
+// Endpointy Połączenia
+// Sekcja zarządzania połączeniem oferuje trzy endpointy. Endpoint GET /api/plc/status synchronicznie pobiera aktualny stan połączenia (nie wymaga komunikacji z PLC). Endpointy POST /api/plc/connect i POST /api/plc/disconnect są asynchroniczne i umożliwiają manualne zarządzanie połączeniem z poziomu interfejsu użytkownika.
+
+// Endpointy Alarmów
+// Cztery endpointy obsługują system alarmów. GET /api/plc/alarms zwraca kompletną listę wszystkich alarmów wraz z historią, podczas gdy GET /api/plc/alarms/active filtruje tylko aktywne. Endpoint POST /api/plc/alarms/clear/:id wykorzystuje parametr ścieżki (route parameter) do kasowania konkretnego alarmu - wartość :id jest parsowana na liczbę całkowitą poprzez parseInt(req.params.id). Endpoint POST /api/plc/alarms/clear-all kasuje wszystkie alarmy jednocześnie.
+
+// Monitorowanie i Sterowanie
+// Endpoint GET /api/plc/device-status pobiera kompletny stan urządzenia (temperatury, ciśnienia, statusy bitowe). Trzy endpointy sterujące - /api/plc/start, /api/plc/stop, /api/plc/reset - wykorzystują metodę POST, ponieważ zmieniają stan urządzenia (zgodnie z RESTful best practices).
+
+// Endpoint Live Data
+// Szczególnie interesujący jest endpoint GET /api/plc/live-data, który wykorzystuje Promise.all() do równoległego wykonania dwóch niezależnych operacji: odczytu stanu urządzenia i pobrania aktywnych alarmów. Dzięki temu czas odpowiedzi jest krótszy niż gdyby operacje były wykonywane sekwencyjnie. Zwrócone dane zawierają również timestamp ISO 8601, co jest przydatne do synchronizacji danych po stronie klienta.
+
+// Gotcha: Jeśli jedna z operacji w Promise.all() się nie powiedzie, całe żądanie zwróci błąd 500 - nie otrzymasz częściowych danych. Jeśli potrzebujesz odporności na częściowe błędy, użyj Promise.allSettled().
+
+// Health Check i Dokumentacja
+// Endpoint GET /api/plc/health wykonuje szybką weryfikację połączenia z PLC. Główny endpoint GET / zwraca samoopisującą się dokumentację API w formacie JSON, pogrupowaną funkcjonalnie - to doskonała praktyka dla API, ponieważ deweloperzy mogą szybko zobaczyć dostępne endpointy.
+
+// Obsługa Błędów
+// Każdy asynchroniczny endpoint jest owinięty w blok try-catch. W przypadku błędu, serwer zwraca status HTTP 500 (Internal Server Error) z obiektem JSON zawierającym pole error z opisem problemu. Ten wzorzec zapewnia spójną obsługę błędów w całym API.
+
+// Graceful Shutdown
+// Kod obsługuje sygnał SIGINT (Ctrl+C) poprzez event listener process.on('SIGINT'). Przed zamknięciem aplikacji, serwer rozłącza się z PLC wywołując modbusService.disconnectFromPLC(), co zamyka połączenie TCP w czysty sposób. To ważne, ponieważ nagłe przerwanie połączenia może spowodować, że PLC będzie utrzymywać "martwe" połączenie przez pewien czas.
+
+// Best Practice: Formatowane wyjście konsoli przy starcie (╔═══╗) nie tylko wygląda profesjonalnie, ale też ułatwia wizualne oddzielenie logów serwera podczas developmentu, szczególnie gdy uruchamiasz wiele procesów jednocześnie.
+
+
+
+
+
+
+
+
+
+
+
 const express = require('express');
 const cors = require('cors');
 const modbusService = require('./modbusService');
@@ -565,12 +767,17 @@ app.use(express.json());
 // POŁĄCZENIE Z PLC
 // ============================================
 
+// Gotcha: Automatyczne połączenie z PLC następuje natychmiast po uruchomieniu serwera poprzez modbusService.connectToPLC().catch(). Jeśli połączenie się nie powiedzie, aplikacja loguje błąd, ale nie zatrzymuje się - pozwala to na późniejsze manualne połączenie poprzez endpoint /api/plc/connect.
+
+
 // Automatyczne połączenie przy starcie
 modbusService.connectToPLC().catch(err => {
   console.error('Nie udało się połączyć przy starcie:', err.message);
 });
 
 // Status połączenia
+
+// Sekcja zarządzania połączeniem oferuje trzy endpointy. Endpoint GET /api/plc/status synchronicznie pobiera aktualny stan połączenia (nie wymaga komunikacji z PLC). Endpointy POST /api/plc/connect i POST /api/plc/disconnect są asynchroniczne i umożliwiają manualne zarządzanie połączeniem z poziomu interfejsu użytkownika.
 app.get('/api/plc/status', (req, res) => {
   const status = modbusService.getConnectionStatus();
   res.json(status);
@@ -599,6 +806,7 @@ app.post('/api/plc/disconnect', async (req, res) => {
 // ============================================
 // ALARMY
 // ============================================
+// Cztery endpointy obsługują system alarmów. GET /api/plc/alarms zwraca kompletną listę wszystkich alarmów wraz z historią, podczas gdy GET /api/plc/alarms/active filtruje tylko aktywne. Endpoint POST /api/plc/alarms/clear/:id wykorzystuje parametr ścieżki (route parameter) do kasowania konkretnego alarmu - wartość :id jest parsowana na liczbę całkowitą poprzez parseInt(req.params.id). Endpoint POST /api/plc/alarms/clear-all kasuje wszystkie alarmy jednocześnie.
 
 // Pobierz wszystkie alarmy
 app.get('/api/plc/alarms', async (req, res) => {
@@ -623,7 +831,10 @@ app.get('/api/plc/alarms/active', async (req, res) => {
 // Skasuj konkretny alarm
 app.post('/api/plc/alarms/clear/:id', async (req, res) => {
   try {
-    const alarmId = parseInt(req.params.id);
+    const alarmId = parseInt(req.params.id, 10);
+if (isNaN(alarmId)) {
+  return res.status(400).json({ error: 'Invalid alarm ID' });
+}
     const result = await modbusService.clearAlarm(alarmId);
     res.json(result);
   } catch (error) {
@@ -644,6 +855,9 @@ app.post('/api/plc/alarms/clear-all', async (req, res) => {
 // ============================================
 // STAN URZĄDZENIA
 // ============================================
+
+// Endpoint GET /api/plc/device-status pobiera kompletny stan urządzenia (temperatury, ciśnienia, statusy bitowe). Trzy endpointy sterujące - /api/plc/start, /api/plc/stop, /api/plc/reset - wykorzystują metodę POST, ponieważ zmieniają stan urządzenia (zgodnie z RESTful best practices).
+
 
 app.get('/api/plc/device-status', async (req, res) => {
   try {
@@ -689,6 +903,10 @@ app.post('/api/plc/reset', async (req, res) => {
 // DANE LIVE (połączone)
 // ============================================
 
+// Szczególnie interesujący jest endpoint GET /api/plc/live-data, który wykorzystuje Promise.all() do równoległego wykonania dwóch niezależnych operacji: odczytu stanu urządzenia i pobrania aktywnych alarmów. Dzięki temu czas odpowiedzi jest krótszy niż gdyby operacje były wykonywane sekwencyjnie. Zwrócone dane zawierają również timestamp ISO 8601, co jest przydatne do synchronizacji danych po stronie klienta.
+
+// Gotcha: Jeśli jedna z operacji w Promise.all() się nie powiedzie, całe żądanie zwróci błąd 500 - nie otrzymasz częściowych danych. Jeśli potrzebujesz odporności na częściowe błędy, użyj Promise.allSettled()
+
 app.get('/api/plc/live-data', async (req, res) => {
   try {
     const [status, alarms] = await Promise.all([
@@ -709,6 +927,8 @@ app.get('/api/plc/live-data', async (req, res) => {
 // ============================================
 // HEALTHCHECK
 // ============================================
+// Endpoint GET /api/plc/health wykonuje szybką weryfikację połączenia z PLC. Główny endpoint GET / zwraca samoopisującą się dokumentację API w formacie JSON, pogrupowaną funkcjonalnie - to doskonała praktyka dla API, ponieważ deweloperzy mogą szybko zobaczyć dostępne endpointy.
+
 
 app.get('/api/plc/health', async (req, res) => {
   try {
@@ -722,6 +942,8 @@ app.get('/api/plc/health', async (req, res) => {
 // ============================================
 // ROOT
 // ============================================
+
+// Każdy asynchroniczny endpoint jest owinięty w blok try-catch. W przypadku błędu, serwer zwraca status HTTP 500 (Internal Server Error) z obiektem JSON zawierającym pole error z opisem problemu. Ten wzorzec zapewnia spójną obsługę błędów w całym API.
 
 app.get('/', (req, res) => {
   res.json({
@@ -768,6 +990,11 @@ app.listen(PORT, () => {
 });
 
 // Graceful shutdown
+
+// Kod obsługuje sygnał SIGINT (Ctrl+C) poprzez event listener process.on('SIGINT'). Przed zamknięciem aplikacji, serwer rozłącza się z PLC wywołując modbusService.disconnectFromPLC(), co zamyka połączenie TCP w czysty sposób. To ważne, ponieważ nagłe przerwanie połączenia może spowodować, że PLC będzie utrzymywać "martwe" połączenie przez pewien czas.
+
+// Best Practice: Formatowane wyjście konsoli przy starcie (╔═══╗) nie tylko wygląda profesjonalnie, ale też ułatwia wizualne oddzielenie logów serwera podczas developmentu, szczególnie gdy uruchamiasz wiele procesów jednocześnie.
+
 process.on('SIGINT', async () => {
   console.log('\n🛑 Zatrzymywanie serwera...');
   await modbusService.disconnectFromPLC();
@@ -822,14 +1049,84 @@ import axios from 'axios';
 
 const API_BASE_URL = 'http://localhost:5000/api/plc';
 
+
+
+
+// Utworzenie instancji axios z konfiguracją
+
+
+
+// Ten fragment kodu tworzy dedykowaną instancję Axios z predefiniowaną konfiguracją dla komunikacji z API PLC. To fundamentalny wzorzec w aplikacjach React, który centralizuje ustawienia HTTP i eliminuje duplikację kodu.
+
+// Axios.create() - Fabryka Instancji
+// Metoda axios.create() jest factory function, która zwraca nowy, niezależny obiekt Axios z własną konfiguracją. To kluczowe rozróżnienie - zamiast używać globalnego importu axios, który wpływałby na wszystkie żądania w aplikacji, tworzysz izolowaną instancję dedykowaną tylko dla komunikacji z PLC. Jeśli Twoja aplikacja komunikuje się z wieloma API (np. PLC + authentication service + external weather API), możesz stworzyć osobne instancje dla każdego, z różnymi konfiguracjami.
+
+// baseURL - Eliminacja Duplikacji
+// Właściwość baseURL: API_BASE_URL (gdzie API_BASE_URL = 'http://localhost:5000/api/plc') definiuje prefix dla wszystkich żądań. Oznacza to, że wszystkie wywołania wykonane przez tę instancję będą automatycznie poprzedzone tym adresem bazowym. Przykładowo, wywołanie plcApi.get('/status') faktycznie wyśle żądanie do http://localhost:5000/api/plc/status.
+
+// Best Practice: Zamiast hardcodować pełne URL-e w każdym wywołaniu, wystarczy przekazać względną ścieżkę. To ułatwia późniejsze zmiany - jeśli backend przeniesiesz na inny port czy domenę, wystarczy zmienić jedną zmienną API_BASE_URL, zamiast szukać i zamieniać URL-e w dziesiątkach miejsc w kodzie.
+
+// Timeout - Ochrona przed Zawieszeniem
+// timeout: 10000 (10 000 milisekund = 10 sekund) ustawia maksymalny czas oczekiwania na odpowiedź serwera. Po przekroczeniu tego limitu, Axios automatycznie anuluje żądanie i odrzuci Promise z błędem o kodzie ECONNABORTED. To kluczowe zabezpieczenie - bez timeout, żądanie do nieosiągalnego PLC mogłoby "wisieć" w nieskończoność, blokując UI i marnując zasoby przeglądarki.
+
+// Gotcha: Wartość 10 sekund może wymagać dostosowania w zależności od specyfiki Twojego środowiska. Jeśli PLC jest w tej samej sieci lokalnej, można skrócić do 5 sekund. Jeśli komunikacja odbywa się przez VPN lub wolniejszą sieć, może być potrzebne wydłużenie do 15-30 sekund.
+
+// Content-Type Header
+// headers: { 'Content-Type': 'application/json' } informuje serwer, że dane w ciele żądania (dla metod POST/PUT) są w formacie JSON. Axios automatycznie serializuje obiekty JavaScript do JSON podczas wysyłania, a ten nagłówek zapewnia, że serwer Express (z middleware express.json()) poprawnie je odczyta.
+
+// Warto zauważyć, że ten header jest ustawiany globalnie dla instancji, więc dotyczy wszystkich żądań. Jeśli w przyszłości będziesz potrzebować wysłać dane w innym formacie (np. FormData dla uploadu plików), możesz nadpisać ten header w konkretnym wywołaniu.
+
+// Konsekwencje Architektury
+// Ta konfiguracja tworzy separation of concerns - szczegóły komunikacji HTTP są oddzielone od logiki komponentów React. Komponenty importują obiekt plcAPI (który używa tej instancji) i wywołują metody jak plcAPI.startDevice(), nie martwiąc się o URL-e, timeout czy nagłówki. To znacznie ułatwia testowanie i refaktoryzację kodu.
+
+
 const plcApi = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 10000,
+  timeout: 10000, // 10 sekund
   headers: {
     'Content-Type': 'application/json'
   }
 });
 
+// Request interceptor - logowanie requestów
+plcApi.interceptors.request.use(
+  (config) => {
+    console.log(`[API Request] ${config.method.toUpperCase()} ${config.url}`);
+    return config;
+  },
+  (error) => {
+    console.error('[API Request Error]', error);
+    return Promise.reject(error);
+  }
+);
+
+// Response interceptor - obsługa błędów
+plcApi.interceptors.response.use(
+  (response) => {
+    console.log(`[API Response] ${response.config.url} - Status: ${response.status}`);
+    return response;
+  },
+  (error) => {
+    // Obsługa różnych typów błędów
+    if (error.code === 'ECONNABORTED') {
+      console.error('[API Timeout] Serwer nie odpowiada - sprawdź połączenie z PLC');
+      error.message = 'Timeout - serwer nie odpowiedział w czasie';
+    } else if (error.response) {
+      // Serwer odpowiedział z kodem błędu (4xx, 5xx)
+      console.error(`[API Error] ${error.response.status}: ${error.response.data?.error || error.message}`);
+      error.message = error.response.data?.error || error.message;
+    } else if (error.request) {
+      // Request został wysłany, ale brak odpowiedzi
+      console.error('[API Error] Brak odpowiedzi od serwera');
+      error.message = 'Brak połączenia z serwerem';
+    } else {
+      console.error('[API Error]', error.message);
+    }
+    return Promise.reject(error);
+  }
+);
+
+// API Client - publiczne metody
 export const plcAPI = {
   // POŁĄCZENIE
   getConnectionStatus: () => plcApi.get('/status'),
@@ -857,8 +1154,19 @@ export const plcAPI = {
   healthCheck: () => plcApi.get('/health')
 };
 
-export default plcApi;
+export default plcAPI;
 ```
+
+**💡 Dlaczego Axios zamiast Fetch API?**
+
+Dla tego projektu (dashboard PLC z monitoringiem real-time) axios jest lepszym wyborem z następujących powodów:
+
+1. **Automatyczna obsługa błędów HTTP** - Axios rzuca wyjątek dla statusów 4xx/5xx automatycznie, eliminując potrzebę ręcznego sprawdzania `response.ok`
+2. **Wbudowany timeout** - Prosty config `timeout: 10000` zamiast implementacji AbortController (~30 linii kodu)
+3. **Automatyczne parsowanie JSON** - Axios automatycznie parsuje odpowiedzi JSON, eliminując `await response.json()`
+4. **Interceptory** - Idealne do centralnego logowania, obsługi błędów połączenia z PLC i ewentualnej autentykacji
+5. **Lepsza diagnostyka** - Rozróżnianie błędów (`error.code`, `error.response`, `error.request`) ułatwia debugowanie problemów z PLC
+6. **Sprawdzona biblioteka** - W komunikacji przemysłowej liczy się niezawodność - axios jest battle-tested
 
 ---
 
@@ -1767,6 +2075,7 @@ body {
 
 .status-badge {
   padding: 6px 12px;
+
   border-radius: 20px;
   font-size: 0.85rem;
   font-weight: 600;
@@ -1849,7 +2158,7 @@ body {
 
 4. **Frontend - Podstawy**
    - Instalacja `axios`
-   - Utworzenie `plcApi.js`
+   - Utworzenie `plcApi.js` z interceptorami
    - Stworzenie komponentów
 
 5. **Frontend - Integracja**
